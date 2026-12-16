@@ -372,6 +372,10 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        let threshold = this.config.local_ack_eliciting_threshold;
+        this.spaces[SpaceId::Data]
+            .pending_acks
+            .set_ack_eliciting_threshold(threshold);
         if path_validated {
             this.on_path_validated();
         }

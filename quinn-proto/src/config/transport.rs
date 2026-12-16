@@ -41,6 +41,7 @@ pub struct TransportConfig {
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
+    pub(crate) local_ack_eliciting_threshold: VarInt,
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
@@ -250,6 +251,21 @@ impl TransportConfig {
         self
     }
 
+    /// How many ack-eliciting packets this endpoint receives before it sends an ACK at once,
+    /// until the peer sets the threshold with an ACK_FREQUENCY frame
+    ///
+    /// The endpoint still acks at once on a gap, on reordering and on an ECN CE mark, and otherwise
+    /// within its `max_ack_delay`. This sets how often this endpoint acks a peer that does not
+    /// support the acknowledgement frequency extension; [`AckFrequencyConfig`] instead asks the
+    /// peer how often to ack this endpoint.
+    ///
+    /// Defaults to 1: an ACK after every second ack-eliciting packet, as RFC 9000 section 13.2.2
+    /// recommends.
+    pub fn local_ack_eliciting_threshold(&mut self, value: VarInt) -> &mut Self {
+        self.local_ack_eliciting_threshold = value;
+        self
+    }
+
     /// Number of consecutive PTOs after which network is considered to be experiencing persistent congestion.
     pub fn persistent_congestion_threshold(&mut self, value: u32) -> &mut Self {
         self.persistent_congestion_threshold = value;
@@ -387,6 +403,7 @@ impl Default for TransportConfig {
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
             ack_frequency_config: None,
+            local_ack_eliciting_threshold: 1u32.into(),
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
@@ -424,6 +441,7 @@ impl fmt::Debug for TransportConfig {
             mtu_discovery_config,
             pad_to_mtu,
             ack_frequency_config,
+            local_ack_eliciting_threshold,
             persistent_congestion_threshold,
             keep_alive_interval,
             crypto_buffer_size,
@@ -453,6 +471,10 @@ impl fmt::Debug for TransportConfig {
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
             .field("ack_frequency_config", ack_frequency_config)
+            .field(
+                "local_ack_eliciting_threshold",
+                local_ack_eliciting_threshold,
+            )
             .field(
                 "persistent_congestion_threshold",
                 persistent_congestion_threshold,

@@ -3515,6 +3515,59 @@ fn ack_frequency_ack_sent_after_reordered_packets_below_threshold() {
     );
 }
 
+/// quinn acks every second ack-eliciting packet of a peer that sent no ACK_FREQUENCY frame, such as
+/// Chrome. So a server whose clients upload media sends an ACK for every second packet of each
+/// upload, on the client's downlink. With a local threshold of 9 it acks every tenth packet, and
+/// still at once after a gap.
+#[test]
+fn local_ack_eliciting_threshold_spaces_acks_to_a_peer_without_ack_frequency() {
+    let _guard = subscribe();
+    assert_eq!(acked_pings(None), [2, 4, 6, 8, 10, 12]);
+    assert_eq!(acked_pings(Some(9)), [10, 12]);
+}
+
+/// The pings, numbered from 1, after which the server sent an ACK, with its local threshold if
+/// given: ten pings that reach it one at a time, a lost one, and a twelfth after the gap.
+fn acked_pings(threshold: Option<u32>) -> Vec<i64> {
+    let mut server_config = server_config();
+    let mut transport = TransportConfig::default();
+    transport
+        .deterministic_packet_numbers(true)
+        .mtu_discovery_config(None);
+    if let Some(threshold) = threshold {
+        transport.local_ack_eliciting_threshold(threshold.into());
+    }
+    server_config.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), server_config);
+    pair.latency = Duration::from_millis(10);
+    let mut client_config = client_config_with_deterministic_pns();
+    Arc::get_mut(&mut client_config.transport)
+        .unwrap()
+        .mtu_discovery_config(None);
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+    pair.drive();
+
+    // The client sends a ping each millisecond, and each reaches the server alone 10 ms later,
+    // well within the server's max_ack_delay of 25 ms. The eleventh is lost.
+    let mut acked = Vec::new();
+    for ms in 0..22 {
+        if ms < 12 {
+            pair.mtu = if ms == 10 { 0 } else { DEFAULT_MTU };
+            pair.client_conn_mut(client_ch).ping();
+            pair.drive_client();
+            pair.mtu = DEFAULT_MTU;
+        }
+        let acks = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+        pair.drive_server();
+        if pair.server_conn_mut(server_ch).stats().frame_tx.acks > acks {
+            // Ping n left at millisecond n - 1 and arrived at n + 9.
+            acked.push(ms - 9);
+        }
+        pair.time += Duration::from_millis(1);
+    }
+    acked
+}
+
 #[test]
 fn ack_frequency_ack_sent_after_reordered_packets_above_threshold() {
     let _guard = subscribe();
