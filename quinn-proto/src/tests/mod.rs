@@ -3522,18 +3522,34 @@ fn ack_frequency_ack_sent_after_reordered_packets_below_threshold() {
 #[test]
 fn local_ack_eliciting_threshold_spaces_acks_to_a_peer_without_ack_frequency() {
     let _guard = subscribe();
-    assert_eq!(acked_pings(None), [2, 4, 6, 8, 10, 12]);
-    assert_eq!(acked_pings(Some(9)), [10, 12]);
+    assert_eq!(acked_pings(None, None), [2, 4, 6, 8, 10, 12]);
+    assert_eq!(acked_pings(Some(9), None), [10, 12]);
 }
 
-/// The pings, numbered from 1, after which the server sent an ACK, with its local threshold if
-/// given: ten pings that reach it one at a time, a lost one, and a twelfth after the gap.
-fn acked_pings(threshold: Option<u32>) -> Vec<i64> {
+/// A local max_ack_delay sets how long the server holds the ACK for a lone packet, and the server
+/// advertises it so the client allows for it in its probe timeout. It works with a local threshold.
+#[test]
+fn local_max_ack_delay_sets_the_ack_timer_and_the_advertised_parameter() {
+    let _guard = subscribe();
+    let delay = Some(Duration::from_millis(50));
+    assert_eq!(lone_ping_ack(None, None), (25, 25));
+    assert_eq!(lone_ping_ack(None, delay), (50, 50));
+    assert_eq!(lone_ping_ack(Some(9), delay), (50, 50));
+    assert_eq!(acked_pings(Some(9), delay), [10, 12]);
+}
+
+/// A connected pair whose server acks with the local threshold and max_ack_delay, if given, and
+/// whose packets take 10 ms each way.
+fn ack_policy_pair(
+    threshold: Option<u32>,
+    max_ack_delay: Option<Duration>,
+) -> (Pair, ConnectionHandle, ConnectionHandle) {
     let mut server_config = server_config();
     let mut transport = TransportConfig::default();
     transport
         .deterministic_packet_numbers(true)
-        .mtu_discovery_config(None);
+        .mtu_discovery_config(None)
+        .local_max_ack_delay(max_ack_delay);
     if let Some(threshold) = threshold {
         transport.local_ack_eliciting_threshold(threshold.into());
     }
@@ -3546,6 +3562,13 @@ fn acked_pings(threshold: Option<u32>) -> Vec<i64> {
         .mtu_discovery_config(None);
     let (client_ch, server_ch) = pair.connect_with(client_config);
     pair.drive();
+    (pair, client_ch, server_ch)
+}
+
+/// The pings, numbered from 1, after which the server sent an ACK: ten pings that reach it one at
+/// a time, a lost one, and a twelfth after the gap.
+fn acked_pings(threshold: Option<u32>, max_ack_delay: Option<Duration>) -> Vec<i64> {
+    let (mut pair, client_ch, server_ch) = ack_policy_pair(threshold, max_ack_delay);
 
     // The client sends a ping each millisecond, and each reaches the server alone 10 ms later,
     // well within the server's max_ack_delay of 25 ms. The eleventh is lost.
@@ -3566,6 +3589,34 @@ fn acked_pings(threshold: Option<u32>) -> Vec<i64> {
         pair.time += Duration::from_millis(1);
     }
     acked
+}
+
+/// The milliseconds from a lone ping's arrival until the server acks it, and the max_ack_delay in
+/// milliseconds that the client received from the server.
+fn lone_ping_ack(threshold: Option<u32>, max_ack_delay: Option<Duration>) -> (u64, u64) {
+    let (mut pair, client_ch, server_ch) = ack_policy_pair(threshold, max_ack_delay);
+    let advertised = pair
+        .client_conn_mut(client_ch)
+        .crypto_session()
+        .transport_parameters()
+        .unwrap()
+        .unwrap()
+        .max_ack_delay
+        .into_inner();
+
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.time += pair.latency;
+    let arrived = pair.time;
+    let acks = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+    for _ in 0..1000 {
+        pair.drive_server();
+        if pair.server_conn_mut(server_ch).stats().frame_tx.acks > acks {
+            return ((pair.time - arrived).as_millis() as u64, advertised);
+        }
+        pair.time += Duration::from_millis(1);
+    }
+    panic!("the server never acked the ping");
 }
 
 #[test]

@@ -376,6 +376,9 @@ impl Connection {
         this.spaces[SpaceId::Data]
             .pending_acks
             .set_ack_eliciting_threshold(threshold);
+        // The peer's max_ack_delay stays at the default until its transport parameters arrive.
+        this.ack_frequency.max_ack_delay =
+            Duration::from_millis(this.config.local_max_ack_delay.into_inner());
         if path_validated {
             this.on_path_validated();
         }

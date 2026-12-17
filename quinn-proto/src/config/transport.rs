@@ -9,7 +9,7 @@ use qlog::streamer::QlogStreamer;
 use crate::QlogStream;
 use crate::{
     Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, VarInt, VarIntBoundsExceeded, congestion,
-    connection::qlog::QlogSink,
+    connection::qlog::QlogSink, transport_parameters::TransportParameters,
 };
 
 /// Parameters governing the core QUIC state machine
@@ -42,6 +42,8 @@ pub struct TransportConfig {
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
     pub(crate) local_ack_eliciting_threshold: VarInt,
+    /// Milliseconds, as the `max_ack_delay` transport parameter carries it
+    pub(crate) local_max_ack_delay: VarInt,
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
@@ -266,6 +268,23 @@ impl TransportConfig {
         self
     }
 
+    /// The longest this endpoint waits before it acks an ack-eliciting packet, until the peer
+    /// sets it with an ACK_FREQUENCY frame
+    ///
+    /// The endpoint uses this delay for its own ACK timer and advertises it as its `max_ack_delay`
+    /// transport parameter, so the peer adds it to its probe timeout. The value is rounded down to
+    /// whole milliseconds and kept between 1 ms, the `min_ack_delay` this endpoint advertises, and
+    /// 2^14 - 1 ms, the largest value RFC 9000 allows.
+    ///
+    /// `None` restores the default of 25 ms from RFC 9000 section 18.2.
+    pub fn local_max_ack_delay(&mut self, value: Option<Duration>) -> &mut Self {
+        self.local_max_ack_delay = match value {
+            Some(delay) => VarInt::from_u32(delay.as_millis().clamp(1, (1 << 14) - 1) as u32),
+            None => TransportParameters::default().max_ack_delay,
+        };
+        self
+    }
+
     /// Number of consecutive PTOs after which network is considered to be experiencing persistent congestion.
     pub fn persistent_congestion_threshold(&mut self, value: u32) -> &mut Self {
         self.persistent_congestion_threshold = value;
@@ -404,6 +423,7 @@ impl Default for TransportConfig {
             pad_to_mtu: false,
             ack_frequency_config: None,
             local_ack_eliciting_threshold: 1u32.into(),
+            local_max_ack_delay: TransportParameters::default().max_ack_delay,
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
@@ -442,6 +462,7 @@ impl fmt::Debug for TransportConfig {
             pad_to_mtu,
             ack_frequency_config,
             local_ack_eliciting_threshold,
+            local_max_ack_delay,
             persistent_congestion_threshold,
             keep_alive_interval,
             crypto_buffer_size,
@@ -475,6 +496,7 @@ impl fmt::Debug for TransportConfig {
                 "local_ack_eliciting_threshold",
                 local_ack_eliciting_threshold,
             )
+            .field("local_max_ack_delay", local_max_ack_delay)
             .field(
                 "persistent_congestion_threshold",
                 persistent_congestion_threshold,
