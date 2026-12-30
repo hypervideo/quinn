@@ -606,6 +606,10 @@ impl SendableFrames {
     }
 }
 
+/// How many packets that aren't ack-eliciting may arrive before an ACK helps the peer to detect
+/// losses. Chosen somewhat arbitrarily.
+const LAZY_ACK_THRESHOLD: u64 = 10;
+
 #[derive(Debug)]
 pub(super) struct PendingAcks {
     /// Whether we should send an ACK immediately, even if that means sending an ACK-only packet
@@ -619,6 +623,8 @@ pub(super) struct PendingAcks {
     ack_eliciting_since_last_ack_sent: u64,
     non_ack_eliciting_since_last_ack_sent: u64,
     ack_eliciting_threshold: u64,
+    /// Whether packets that are sent anyway carry ACKs for packets that did not ask for one
+    voluntary_acks: bool,
     /// The reordering threshold, controlling how we respond to out-of-order ack-eliciting packets
     ///
     /// Different values enable different behavior:
@@ -630,9 +636,15 @@ pub(super) struct PendingAcks {
     /// The earliest ack-eliciting packet since the last ACK was sent, used to calculate the moment
     /// upon which `max_ack_delay` elapses
     earliest_ack_eliciting_since_last_ack_sent: Option<Instant>,
-    /// The packet number ranges of ack-eliciting packets the peer hasn't confirmed receipt of ACKs
+    /// The packet number ranges of received packets that the peer hasn't confirmed receipt of ACKs
     /// for
-    ranges: ArrayRangeSet,
+    received_ranges: ArrayRangeSet,
+    /// The ranges of the last ACK that had news, to repeat it until the peer confirms it.
+    last_ack_ranges: ArrayRangeSet,
+    /// `largest_packet` when that ACK was sent
+    last_ack_largest_packet: Option<(u64, Instant)>,
+    /// The ECN counts of that ACK
+    last_ack_ecn_counts: frame::EcnCounts,
     /// The packet with the largest packet number, and the time upon which it was received (used to
     /// calculate ACK delay in [`PendingAcks::ack_delay`])
     largest_packet: Option<(u64, Instant)>,
@@ -649,9 +661,13 @@ impl PendingAcks {
             ack_eliciting_since_last_ack_sent: 0,
             non_ack_eliciting_since_last_ack_sent: 0,
             ack_eliciting_threshold: 1,
+            voluntary_acks: true,
             reordering_threshold: 1,
             earliest_ack_eliciting_since_last_ack_sent: None,
-            ranges: ArrayRangeSet::default(),
+            received_ranges: ArrayRangeSet::default(),
+            last_ack_ranges: ArrayRangeSet::default(),
+            last_ack_largest_packet: None,
+            last_ack_ecn_counts: frame::EcnCounts::ZERO,
             largest_packet: None,
             largest_ack_eliciting_packet: None,
             largest_acked: None,
@@ -665,6 +681,10 @@ impl PendingAcks {
 
     pub(super) fn set_ack_eliciting_threshold(&mut self, threshold: VarInt) {
         self.ack_eliciting_threshold = threshold.into_inner();
+    }
+
+    pub(super) fn set_voluntary_acks(&mut self, value: bool) {
+        self.voluntary_acks = value;
     }
 
     pub(super) fn set_immediate_ack_required(&mut self) {
@@ -682,18 +702,46 @@ impl PendingAcks {
 
     /// Whether any ACK frames can be sent even if doing so requires a dedicated packet
     pub(super) fn can_send(&self) -> bool {
-        self.immediate_ack_required && !self.ranges.is_empty()
+        self.immediate_ack_required && !self.ranges().is_empty()
     }
 
     /// Whether any ACK frames can be sent in data-initiated packets
     pub(super) fn can_send_with_other_frames(&self) -> bool {
-        !self.ranges.is_empty()
+        !self.ranges().is_empty()
+    }
+
+    /// Whether the received packets are worth a new ACK. If not, the last one is repeated.
+    ///
+    /// Without voluntary ACKs, only news about the peer's data counts: an ack-eliciting packet
+    /// arrived, or the peer seems stuck.
+    fn has_news(&self) -> bool {
+        self.voluntary_acks
+            || self.ack_eliciting_since_last_ack_sent > 0
+            || self.peer_may_be_stuck()
+    }
+
+    /// Whether packets went missing since the last ACK, and many packet numbers later still no
+    /// ack-eliciting packet has arrived
+    ///
+    /// The lost packets can fill the peer's congestion window, which then lets nothing but ACKs out
+    /// until the peer learns of the loss.
+    fn peer_may_be_stuck(&self) -> bool {
+        let newest = self.received_ranges.iter().next_back();
+        newest
+            .zip(self.last_ack_largest_packet)
+            .is_some_and(|(newest, (last_acked, _))| {
+                newest.start > last_acked + 1 && newest.end > last_acked + 1 + LAZY_ACK_THRESHOLD
+            })
     }
 
     /// Returns the delay since the packet with the largest packet number was received
     pub(super) fn ack_delay(&self, now: Instant) -> Duration {
-        self.largest_packet
-            .map_or(Duration::default(), |(_, received)| now - received)
+        let largest_packet = if self.has_news() {
+            self.largest_packet
+        } else {
+            self.last_ack_largest_packet
+        };
+        largest_packet.map_or(Duration::default(), |(_, received)| now - received)
     }
 
     /// Handle receipt of a new packet
@@ -777,16 +825,24 @@ impl PendingAcks {
     /// Should be called whenever ACKs have been sent
     ///
     /// This will suppress sending further ACKs until additional ACK eliciting frames arrive
-    pub(super) fn acks_sent(&mut self) {
+    ///
+    /// `ecn_counts` are the current counts of the packet number space.
+    pub(super) fn acks_sent(&mut self, ecn_counts: frame::EcnCounts) {
         // It is possible (though unlikely) that the ACKs we just sent do not cover all the
         // ACK-eliciting packets we have received (e.g. if there is not enough room in the packet to
         // fit all the ranges). To keep things simple, however, we assume they do. If there are
         // indeed some ACKs that weren't covered, the packets might be ACKed later anyway, because
-        // they are still contained in `self.ranges`. If we somehow fail to send the ACKs at a later
-        // moment, the peer will assume the packets got lost and will retransmit their frames in a
-        // new packet, which is suboptimal, because we already received them. Our assumption here is
-        // that simplicity results in code that is more performant, even in the presence of
+        // they are still contained in `self.received_ranges`. If we somehow fail to send the ACKs at
+        // a later moment, the peer will assume the packets got lost and will retransmit their frames
+        // in a new packet, which is suboptimal, because we already received them. Our assumption
+        // here is that simplicity results in code that is more performant, even in the presence of
         // occasional redundant retransmits.
+        if self.has_news() {
+            // The application can disable voluntary ACKs while this ACK is still unconfirmed.
+            self.last_ack_ranges = self.received_ranges.clone();
+            self.last_ack_largest_packet = self.largest_packet;
+            self.last_ack_ecn_counts = ecn_counts;
+        }
         self.immediate_ack_required = false;
         self.ack_eliciting_since_last_ack_sent = 0;
         self.non_ack_eliciting_since_last_ack_sent = 0;
@@ -796,25 +852,44 @@ impl PendingAcks {
 
     /// Insert one packet that needs to be acknowledged
     pub(super) fn insert_one(&mut self, packet: u64, now: Instant) {
-        self.ranges.insert_one(packet);
+        self.received_ranges.insert_one(packet);
 
         if self.largest_packet.is_none_or(|(pn, _)| packet > pn) {
             self.largest_packet = Some((packet, now));
         }
 
-        if self.ranges.len() > MAX_ACK_BLOCKS {
-            self.ranges.pop_min();
+        if self.received_ranges.len() > MAX_ACK_BLOCKS {
+            self.received_ranges.pop_min();
         }
     }
 
     /// Remove ACKs of packets numbered at or below `max` from the set of pending ACKs
     pub(super) fn subtract_below(&mut self, max: u64) {
-        self.ranges.remove(0..(max + 1));
+        self.received_ranges.remove(0..(max + 1));
+        if self.last_ack_ranges.max().is_some_and(|last| max >= last) {
+            self.last_ack_ranges = ArrayRangeSet::default();
+        }
     }
 
-    /// Returns the set of currently pending ACK ranges
+    /// Returns the ranges that the next ACK holds, or an empty set if none is due
     pub(super) fn ranges(&self) -> &ArrayRangeSet {
-        &self.ranges
+        if self.has_news() {
+            &self.received_ranges
+        } else {
+            &self.last_ack_ranges
+        }
+    }
+
+    /// Returns the ECN counts that belong to `ranges()`, given the current ones
+    ///
+    /// Current counts with the ranges of an earlier ACK would make the peer expect too much of the
+    /// next increase, and its ECN validation would fail.
+    pub(super) fn ecn_counts(&self, current: frame::EcnCounts) -> frame::EcnCounts {
+        if self.has_news() {
+            current
+        } else {
+            self.last_ack_ecn_counts
+        }
     }
 
     /// Queue an ACK if a significant number of non-ACK-eliciting packets have not yet been
@@ -825,10 +900,10 @@ impl PendingAcks {
     pub(super) fn maybe_ack_non_eliciting(&mut self) {
         // If we're going to send a packet anyway, and we've received a significant number of
         // non-ACK-eliciting packets, then include an ACK to help the peer perform timely loss
-        // detection even if they're not sending any ACK-eliciting packets themselves. Exact
-        // threshold chosen somewhat arbitrarily.
-        const LAZY_ACK_THRESHOLD: u64 = 10;
-        if self.non_ack_eliciting_since_last_ack_sent > LAZY_ACK_THRESHOLD {
+        // detection even if they're not sending any ACK-eliciting packets themselves.
+        if self.non_ack_eliciting_since_last_ack_sent > LAZY_ACK_THRESHOLD
+            && !self.ranges().is_empty()
+        {
             self.immediate_ack_required = true;
         }
     }
@@ -1074,12 +1149,76 @@ mod test {
         acks.packet_received(now, 0, true, &dedup);
 
         // Sanity check
-        assert!(!acks.ranges.is_empty());
+        assert!(!acks.received_ranges.is_empty());
         assert!(!acks.can_send());
 
         // Can send ACK after max_ack_delay exceeded
         acks.set_immediate_ack_required();
         assert!(acks.can_send());
+    }
+
+    #[test]
+    fn disabling_voluntary_acks_keeps_the_old_ranges_and_delay_origin() {
+        let mut acks = PendingAcks::new();
+        let mut dedup = Dedup::new();
+        let start = Instant::now();
+        for n in [0, 2] {
+            dedup.insert(n);
+            acks.insert_one(n, start);
+            acks.packet_received(start, n, true, &dedup);
+        }
+        acks.acks_sent(frame::EcnCounts::ZERO);
+
+        // One ACK fills a gap and one extends the largest packet number.
+        let now = start + Duration::from_millis(10);
+        for n in [1, 3] {
+            dedup.insert(n);
+            acks.insert_one(n, now);
+            acks.packet_received(now, n, false, &dedup);
+        }
+        assert_eq!(acks.ranges().max(), Some(3));
+        acks.set_voluntary_acks(false);
+        assert!(acks.can_send_with_other_frames());
+        assert_eq!(acks.ranges().elts().collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(acks.ack_delay(now), now - start);
+        acks.acks_sent(frame::EcnCounts::ZERO);
+        acks.subtract_below(2);
+        assert!(!acks.can_send_with_other_frames());
+
+        dedup.insert(4);
+        acks.insert_one(4, now);
+        acks.packet_received(now, 4, true, &dedup);
+        assert_eq!(acks.ranges().elts().collect::<Vec<_>>(), [3, 4]);
+    }
+
+    #[test]
+    fn without_voluntary_acks_a_gap_counts_once_no_data_follows() {
+        let mut acks = PendingAcks::new();
+        acks.set_voluntary_acks(false);
+        let mut dedup = Dedup::new();
+        let now = Instant::now();
+        let mut largest_after = |acks: &mut PendingAcks, n, ack_eliciting| {
+            dedup.insert(n);
+            acks.insert_one(n, now);
+            acks.packet_received(now, n, ack_eliciting, &dedup);
+            acks.ranges().max()
+        };
+        largest_after(&mut acks, 0, true);
+        acks.acks_sent(frame::EcnCounts::ZERO);
+        // Without a gap there is never news.
+        for n in 1..20 {
+            assert_eq!(largest_after(&mut acks, n, false), Some(0));
+        }
+        largest_after(&mut acks, 20, true);
+        acks.acks_sent(frame::EcnCounts::ZERO);
+
+        // Packet 21 is missing.
+        for n in 22..31 {
+            assert_eq!(largest_after(&mut acks, n, false), Some(20));
+        }
+        assert_eq!(largest_after(&mut acks, 31, false), Some(31));
+        acks.acks_sent(frame::EcnCounts::ZERO);
+        assert_eq!(largest_after(&mut acks, 32, false), Some(31));
     }
 
     #[test]

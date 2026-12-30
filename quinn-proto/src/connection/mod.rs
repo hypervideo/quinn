@@ -918,7 +918,8 @@ impl Connection {
             pad_datagram |= sent.requires_padding;
 
             if sent.largest_acked.is_some() {
-                self.spaces[space_id].pending_acks.acks_sent();
+                let space = &mut self.spaces[space_id];
+                space.pending_acks.acks_sent(space.ecn_counters);
                 self.timers.stop(Timer::MaxAckDelay);
                 self.next_bundled_ack_time = Some(now + self.next_bundled_ack_delay());
             }
@@ -1467,6 +1468,16 @@ impl Connection {
     /// decrement by one for each time a remotely initiated stream of matching directionality is closed.
     pub fn max_concurrent_streams(&self, dir: Dir) -> u64 {
         self.streams.max_concurrent(dir)
+    }
+
+    /// Whether to advance ACK ranges for an uninterrupted sequence of ACK-only packets.
+    ///
+    /// Enabled by default. When disabled, repeat unconfirmed ACKs until an ack-eliciting
+    /// packet arrives or a gap suggests that the peer is waiting for loss detection.
+    pub fn set_voluntary_acks(&mut self, enabled: bool) {
+        self.spaces[SpaceId::Data]
+            .pending_acks
+            .set_voluntary_acks(enabled);
     }
 
     /// See [`TransportConfig::send_window()`]
@@ -3475,11 +3486,7 @@ impl Connection {
 
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(space.crypto.is_some(), "tried to send ACK in 0-RTT");
-        let ecn = if receiving_ecn {
-            Some(&space.ecn_counters)
-        } else {
-            None
-        };
+        let ecn = receiving_ecn.then(|| space.pending_acks.ecn_counts(space.ecn_counters));
 
         let delay_micros = space.pending_acks.ack_delay(now).as_micros() as u64;
 
@@ -3494,7 +3501,7 @@ impl Connection {
         );
 
         let no_acks_len = buf.len();
-        frame::Ack::encode(delay as _, space.pending_acks.ranges(), ecn, buf);
+        frame::Ack::encode(delay as _, space.pending_acks.ranges(), ecn.as_ref(), buf);
         if buf.len() > max_size {
             // The ACK frame is too large. Remove it.
             buf.truncate(no_acks_len);

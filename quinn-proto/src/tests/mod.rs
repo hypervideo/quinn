@@ -3538,11 +3538,244 @@ fn local_max_ack_delay_sets_the_ack_timer_and_the_advertised_parameter() {
     assert_eq!(acked_pings(Some(9), delay), [10, 12]);
 }
 
-/// A connected pair whose server acks with the local threshold and max_ack_delay, if given, and
-/// whose packets take 10 ms each way.
+/// A client that only receives sends nothing but ACK-only packets. Without voluntary ACKs, the
+/// server's data carries none for them, until the client sends a packet that asks for one.
+#[test]
+fn voluntary_acks_can_be_turned_off() {
+    let _guard = subscribe();
+    let (while_receiving, after_ping) = acks_to_a_receiving_client(true);
+    assert!(while_receiving > 0 && after_ping > 0);
+    assert_eq!(acks_to_a_receiving_client(false), (0, 1));
+}
+
+#[test]
+fn sparse_client_gets_an_ack_after_a_lost_ack() {
+    for voluntary_acks in [true, false] {
+        let delay = Duration::from_millis(50);
+        let (mut pair, client, _) = ack_policy_pair(Some(16), Some(delay), voluntary_acks);
+        let ping = |pair: &mut Pair| {
+            pair.client_conn_mut(client).ping();
+            pair.drive_client();
+            pair.time += pair.latency;
+            pair.drive_server();
+            pair.time += delay;
+            pair.drive_server();
+        };
+        ping(&mut pair);
+        assert_eq!(pair.client.inbound.len(), 1);
+        pair.client.inbound.clear();
+
+        // The ACK for the next ping must cover both packets by the deadline.
+        ping(&mut pair);
+        assert!(pair.client_conn_mut(client).bytes_in_flight() > 0);
+        pair.time += pair.latency;
+        pair.drive_client();
+        assert_eq!(pair.client_conn_mut(client).bytes_in_flight(), 0);
+        assert_eq!(pair.client_conn_mut(client).stats().path.lost_packets, 0);
+    }
+}
+
+#[test]
+fn client_detects_loss_after_a_three_second_uplink_outage() {
+    fn recovery_ms(voluntary_acks: bool, first_ping_ms: u64) -> u64 {
+        let (mut pair, client, server) =
+            ack_policy_pair(Some(16), Some(Duration::from_millis(50)), voluntary_acks);
+        // Lose three datagrams, then leave the client with only ACKs to send
+        // between probes. The server can expose the gap by acknowledging them.
+        for ms in 0..6000 {
+            if ms < 30 && ms % 10 == 0 {
+                pair.client_datagrams(client)
+                    .send(Bytes::from_static(&[0; 1100]), true)
+                    .unwrap();
+            }
+            if ms >= first_ping_ms && ms % 20 == 0 {
+                pair.server_conn_mut(server).ping();
+            }
+            pair.mtu = if ms < 3000 { 0 } else { DEFAULT_MTU };
+            pair.drive_client();
+            pair.mtu = DEFAULT_MTU;
+            pair.drive_server();
+            if pair.client_conn_mut(client).stats().path.lost_packets >= 3 {
+                assert!(ms >= 3000);
+                return ms - 3000;
+            }
+            pair.time += Duration::from_millis(1);
+        }
+        panic!("no loss detected after the uplink recovered");
+    }
+
+    // With no downlink during the outage, fewer packet numbers pass before
+    // the first ACK gets through. Check both cases against the usual policy.
+    for first_ping_ms in [0, 3000] {
+        let baseline = recovery_ms(true, first_ping_ms);
+        let actual = recovery_ms(false, first_ping_ms);
+        assert!(baseline <= 70, "{baseline} ms");
+        assert!(actual <= baseline, "{actual} ms vs {baseline} ms");
+    }
+}
+
+#[test]
+fn a_probe_repeats_a_lost_ack_without_voluntary_acks() {
+    let (mut pair, client, server) = ack_policy_pair(Some(16), None, false);
+    let acks = |pair: &mut Pair| pair.server_conn_mut(server).stats().frame_tx.acks;
+    let before = acks(&mut pair);
+    pair.client_conn_mut(client).ping();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.server_conn_mut(server).ping();
+    pair.mtu = 0;
+    pair.drive_server();
+    assert_eq!(acks(&mut pair), before + 1);
+
+    // Nothing else arrives from the client before the server's probe timeout.
+    pair.mtu = DEFAULT_MTU;
+    pair.time += Duration::from_secs(1);
+    pair.drive_server();
+    assert_eq!(acks(&mut pair), before + 2);
+}
+
+#[test]
+fn a_receiving_client_learns_of_its_lost_packet_without_voluntary_acks() {
+    let (mut pair, client, server) = ack_policy_pair(Some(16), None, false);
+    pair.client_conn_mut(client).ping();
+    pair.mtu = 0;
+    pair.drive_client();
+    pair.mtu = DEFAULT_MTU;
+
+    // The client sends nothing but ACKs from now on. Its probe timeout is further away than this.
+    for _ in 0..60 {
+        pair.server_conn_mut(server).ping();
+        pair.drive_server();
+        pair.drive_client();
+        pair.time += Duration::from_millis(1);
+    }
+    assert_eq!(pair.client_conn_mut(client).stats().path.lost_packets, 1);
+}
+
+#[test]
+fn a_lost_gap_report_is_repeated_even_with_full_datagrams() {
+    let (mut pair, client, server) = ack_policy_pair(Some(16), None, false);
+    let acks = |pair: &mut Pair| pair.server_conn_mut(server).stats().frame_tx.acks;
+    let before = acks(&mut pair);
+    pair.latency = Duration::ZERO;
+    pair.client_conn_mut(client).ping();
+    pair.mtu = 0;
+    pair.drive_client();
+    pair.mtu = DEFAULT_MTU;
+
+    // Hold the client's ACK-only packets until two batches of eleven are ready.
+    let mut replies = std::collections::VecDeque::new();
+    for _ in 0..48 {
+        pair.server_conn_mut(server).ping();
+        pair.drive_server();
+        pair.drive_client();
+        replies.append(&mut pair.server.inbound);
+    }
+    let size = pair.server_conn_mut(server).datagrams().max_size().unwrap();
+    for n in 1..=2 {
+        pair.server.inbound.extend(replies.drain(..11));
+        pair.server_conn_mut(server)
+            .datagrams()
+            .send(Bytes::from(vec![0; size]), true)
+            .unwrap();
+        pair.drive_server();
+        assert_eq!(acks(&mut pair), before + n);
+        // Lose the report, so the peer cannot confirm it before the next batch.
+        pair.client.inbound.clear();
+    }
+}
+
+#[test]
+fn a_repeated_ack_keeps_the_peers_ecn_working() {
+    let (mut pair, client, server) = ack_policy_pair(Some(16), None, false);
+    assert!(pair.client_conn_mut(client).using_ecn());
+    for lost_ack in [true, false] {
+        pair.client_conn_mut(client).ping();
+        pair.drive_client();
+        pair.time += pair.latency;
+        pair.server_conn_mut(server).ping();
+        pair.mtu = if lost_ack { 0 } else { DEFAULT_MTU };
+        pair.drive_server();
+        pair.mtu = DEFAULT_MTU;
+        // The client's ACK-only packets arrive while the server repeats its ACK.
+        for _ in 0..100 {
+            pair.server_conn_mut(server).ping();
+            pair.drive_server();
+            pair.drive_client();
+            pair.time += Duration::from_millis(1);
+        }
+    }
+    assert!(pair.client_conn_mut(client).using_ecn());
+}
+
+#[test]
+fn no_dedicated_ack_in_reply_to_ack_only_after_a_gap() {
+    let (mut pair, client, server) = ack_policy_pair(Some(16), None, false);
+    pair.client_conn_mut(client).ping();
+    pair.drive();
+    pair.latency = Duration::ZERO;
+    let mut replies = std::collections::VecDeque::new();
+    for _ in 0..48 {
+        pair.server_conn_mut(server).ping();
+        pair.drive_server();
+        pair.drive_client();
+        replies.append(&mut pair.server.inbound);
+    }
+    pair.server.inbound.extend(replies.drain(..16));
+    pair.server_conn_mut(server).ping();
+    pair.drive_server();
+    replies.pop_front().unwrap();
+    pair.server.inbound.push_back(replies.pop_front().unwrap());
+    // The client sent only an ACK. No pings are pending on the server.
+    let before = pair.server_conn_mut(server).stats().frame_tx.acks;
+    pair.drive_server();
+    assert_eq!(pair.server_conn_mut(server).stats().frame_tx.acks, before);
+}
+
+#[test]
+fn neither_ce_nor_closing_triggers_a_voluntary_ack() {
+    let (mut pair, _, server) = ack_policy_pair(Some(16), None, false);
+    let before = pair.server_conn_mut(server).stats().frame_tx.acks;
+    pair.server_conn_mut(server).ping();
+    pair.drive_server();
+    pair.time += pair.latency;
+    pair.drive_client();
+    pair.time += Duration::from_millis(25);
+    pair.drive_client();
+    pair.server.inbound.back_mut().unwrap().1 = Some(EcnCodepoint::Ce);
+    pair.time += pair.latency;
+    pair.drive_server();
+    assert_eq!(pair.server_conn_mut(server).stats().frame_tx.acks, before);
+
+    let now = pair.time;
+    pair.server_conn_mut(server)
+        .close(now, VarInt(0), Bytes::new());
+    pair.drive_server();
+    assert_eq!(pair.server_conn_mut(server).stats().frame_tx.acks, before);
+}
+
+/// The ACK frames that a client gets while it answers 40 pings of the server with ACK-only packets,
+/// and those that it gets after a ping of its own.
+fn acks_to_a_receiving_client(voluntary_acks: bool) -> (u64, u64) {
+    let (mut pair, client_ch, server_ch) = ack_policy_pair(Some(16), None, voluntary_acks);
+    let acks = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+    let start = acks(&mut pair);
+    for _ in 0..40 {
+        pair.server_conn_mut(server_ch).ping();
+        pair.drive();
+    }
+    let received = acks(&mut pair);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    (received - start, acks(&mut pair) - received)
+}
+
+/// A connected pair whose server acks with the local threshold and max_ack_delay, if given, with or
+/// without voluntary ACKs, and whose packets take 10 ms each way.
 fn ack_policy_pair(
     threshold: Option<u32>,
     max_ack_delay: Option<Duration>,
+    voluntary_acks: bool,
 ) -> (Pair, ConnectionHandle, ConnectionHandle) {
     let mut server_config = server_config();
     let mut transport = TransportConfig::default();
@@ -3561,6 +3794,9 @@ fn ack_policy_pair(
         .unwrap()
         .mtu_discovery_config(None);
     let (client_ch, server_ch) = pair.connect_with(client_config);
+    if !voluntary_acks {
+        pair.server_conn_mut(server_ch).set_voluntary_acks(false);
+    }
     pair.drive();
     (pair, client_ch, server_ch)
 }
@@ -3568,7 +3804,7 @@ fn ack_policy_pair(
 /// The pings, numbered from 1, after which the server sent an ACK: ten pings that reach it one at
 /// a time, a lost one, and a twelfth after the gap.
 fn acked_pings(threshold: Option<u32>, max_ack_delay: Option<Duration>) -> Vec<i64> {
-    let (mut pair, client_ch, server_ch) = ack_policy_pair(threshold, max_ack_delay);
+    let (mut pair, client_ch, server_ch) = ack_policy_pair(threshold, max_ack_delay, true);
 
     // The client sends a ping each millisecond, and each reaches the server alone 10 ms later,
     // well within the server's max_ack_delay of 25 ms. The eleventh is lost.
@@ -3594,7 +3830,7 @@ fn acked_pings(threshold: Option<u32>, max_ack_delay: Option<Duration>) -> Vec<i
 /// The milliseconds from a lone ping's arrival until the server acks it, and the max_ack_delay in
 /// milliseconds that the client received from the server.
 fn lone_ping_ack(threshold: Option<u32>, max_ack_delay: Option<Duration>) -> (u64, u64) {
-    let (mut pair, client_ch, server_ch) = ack_policy_pair(threshold, max_ack_delay);
+    let (mut pair, client_ch, server_ch) = ack_policy_pair(threshold, max_ack_delay, true);
     let advertised = pair
         .client_conn_mut(client_ch)
         .crypto_session()

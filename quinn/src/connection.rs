@@ -663,6 +663,13 @@ impl Connection {
         conn.wake();
     }
 
+    /// See [`proto::Connection::set_voluntary_acks()`].
+    pub fn set_voluntary_acks(&self, enabled: bool) {
+        let mut conn = self.0.state.lock("set_voluntary_acks");
+        conn.inner.set_voluntary_acks(enabled);
+        conn.wake();
+    }
+
     /// See [`proto::TransportConfig::send_window()`]
     pub fn set_send_window(&self, send_window: u64) {
         let mut conn = self.0.state.lock("set_send_window");
