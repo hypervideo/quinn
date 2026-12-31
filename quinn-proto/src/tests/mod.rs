@@ -3385,6 +3385,28 @@ fn ack_frequency_speaks_the_draft_of_the_client() {
     }
 }
 
+#[test]
+fn lost_ack_frequency_is_sent_again() {
+    let _guard = subscribe();
+    let mut ack_frequency = AckFrequencyConfig::default();
+    ack_frequency.ack_eliciting_threshold(u32::MAX.into());
+    let mut server_config = server_config();
+    Arc::get_mut(&mut server_config.transport)
+        .unwrap()
+        .ack_frequency_config(Some(ack_frequency));
+    let mut pair = Pair::new(Default::default(), server_config);
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.drive_server();
+    // The server's first flight, which holds the frame, is lost
+    assert!(!pair.client.inbound.is_empty());
+    pair.client.inbound.clear();
+    pair.drive();
+
+    let stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(stats.frame_rx.ack_frequency, 1);
+}
+
 fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle, ConnectionHandle) {
     let mut client_config = client_config_with_deterministic_pns();
     let mut ack_freq_config = AckFrequencyConfig::default();
