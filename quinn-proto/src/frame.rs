@@ -1044,6 +1044,15 @@ mod test {
         let mut draft00 = Vec::new();
         frame.encode_draft00(&mut draft00);
         assert_eq!(draft00, hex!("40af 01 01 80004e20 00"));
+
+        // The largest threshold stays the largest
+        let frame = AckFrequency {
+            ack_eliciting_threshold: VarInt::MAX,
+            ..frame
+        };
+        let mut draft00 = Vec::new();
+        frame.encode_draft00(&mut draft00);
+        assert_eq!(draft00, hex!("40af 01 ffffffffffffffff 80004e20 00"));
     }
 
     #[test]

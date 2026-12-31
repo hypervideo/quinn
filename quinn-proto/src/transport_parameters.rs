@@ -485,9 +485,17 @@ impl TransportParameters {
                     0 => params.grease_quic_bit = true,
                     _ => return Err(Error::Malformed),
                 },
-                TransportParameterId::MinAckDelayDraft07 => params.min_ack_delay = Some(r.get()?),
+                TransportParameterId::MinAckDelayDraft07 => {
+                    if params.min_ack_delay.is_some() {
+                        return Err(Error::Malformed);
+                    }
+                    params.min_ack_delay = Some(r.get()?);
+                }
                 TransportParameterId::MinAckDelayDraft00 => {
-                    params.min_ack_delay_draft00 = Some(r.get()?)
+                    if params.min_ack_delay_draft00.is_some() {
+                        return Err(Error::Malformed);
+                    }
+                    params.min_ack_delay_draft00 = Some(r.get()?);
                 }
                 _ => {
                     macro_rules! parse {
@@ -892,6 +900,31 @@ mod test {
             }
             .write(&mut without);
             assert_eq!(with, without);
+        }
+    }
+
+    #[test]
+    fn min_ack_delay_sent_twice_is_malformed() {
+        let current = TransportParameters {
+            min_ack_delay: Some(1_000u32.into()),
+            ..TransportParameters::default()
+        };
+        let draft00 = TransportParameters {
+            grease_transport_parameter: Some(ReservedTransportParameter::for_test(
+                TransportParameterId::MinAckDelayDraft00,
+                1_000u32.into(),
+            )),
+            ..TransportParameters::default()
+        };
+        for sent in [current, draft00] {
+            let mut buf = Vec::new();
+            sent.write(&mut buf);
+            assert!(TransportParameters::read(Side::Server, &mut buf.as_slice()).is_ok());
+            sent.write(&mut buf);
+            assert_eq!(
+                TransportParameters::read(Side::Server, &mut buf.as_slice()),
+                Err(Error::Malformed)
+            );
         }
     }
 
