@@ -88,6 +88,12 @@ macro_rules! make_struct {
             /// If a value is provided, it implies that the endpoint supports QUIC Acknowledgement
             /// Frequency
             pub(crate) min_ack_delay: Option<VarInt>,
+            /// `min_ack_delay` of a peer that speaks draft 00 of QUIC Acknowledgement Frequency, such as
+            /// Firefox
+            ///
+            /// Only read, never sent. Such a peer takes the ACK_FREQUENCY frame of its draft (see
+            /// [`crate::frame::AckFrequency::encode_draft00`]) and has no IMMEDIATE_ACK frame.
+            pub(crate) min_ack_delay_draft00: Option<VarInt>,
 
             // Server-only
             /// The value of the Destination Connection ID field from the first Initial packet sent
@@ -126,6 +132,7 @@ macro_rules! make_struct {
                     initial_src_cid: None,
                     grease_quic_bit: false,
                     min_ack_delay: None,
+                    min_ack_delay_draft00: None,
 
                     original_dst_cid: None,
                     retry_src_cid: None,
@@ -479,6 +486,9 @@ impl TransportParameters {
                     _ => return Err(Error::Malformed),
                 },
                 TransportParameterId::MinAckDelayDraft07 => params.min_ack_delay = Some(r.get()?),
+                TransportParameterId::MinAckDelayDraft00 => {
+                    params.min_ack_delay_draft00 = Some(r.get()?)
+                }
                 _ => {
                     macro_rules! parse {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -516,10 +526,11 @@ impl TransportParameters {
             || params.initial_max_streams_bidi.0 > MAX_STREAM_COUNT
             || params.initial_max_streams_uni.0 > MAX_STREAM_COUNT
             // https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-08.html#section-3-4
-            || params.min_ack_delay.is_some_and(|min_ack_delay| {
+            || [params.min_ack_delay, params.min_ack_delay_draft00]
+                .into_iter()
+                .flatten()
                 // min_ack_delay uses microseconds, whereas max_ack_delay uses milliseconds
-                min_ack_delay.0 > params.max_ack_delay.0 * 1_000
-            })
+                .any(|min_ack_delay| min_ack_delay.0 > params.max_ack_delay.0 * 1_000)
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-8
             || (side.is_server()
                 && (params.original_dst_cid.is_some()
@@ -578,6 +589,18 @@ impl ReservedTransportParameter {
             id,
             payload,
             payload_len,
+        }
+    }
+
+    /// A parameter that this endpoint does not send otherwise, with an integer as its value
+    #[cfg(test)]
+    pub(crate) fn for_test(id: TransportParameterId, value: VarInt) -> Self {
+        let mut payload = [0; Self::MAX_PAYLOAD_LEN];
+        (&mut payload[..]).write(value);
+        Self {
+            id: VarInt::from_u64(id as u64).unwrap(),
+            payload,
+            payload_len: value.size(),
         }
     }
 
@@ -645,10 +668,13 @@ pub(crate) enum TransportParameterId {
 
     // https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency#section-10.1
     MinAckDelayDraft07 = 0xFF04DE1B,
+
+    // https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-00.html#section-3
+    MinAckDelayDraft00 = 0xFF02DE1A,
 }
 
 impl TransportParameterId {
-    /// Array with all supported transport parameter IDs
+    /// Array with all transport parameter IDs that we can send
     const SUPPORTED: [Self; 21] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
@@ -710,6 +736,7 @@ impl TryFrom<u64> for TransportParameterId {
             id if Self::RetrySourceConnectionId == id => Self::RetrySourceConnectionId,
             id if Self::GreaseQuicBit == id => Self::GreaseQuicBit,
             id if Self::MinAckDelayDraft07 == id => Self::MinAckDelayDraft07,
+            id if Self::MinAckDelayDraft00 == id => Self::MinAckDelayDraft00,
             _ => return Err(()),
         };
         Ok(param)
@@ -839,6 +866,36 @@ mod test {
     }
 
     #[test]
+    fn min_ack_delay_of_draft_00_is_read_and_never_sent() {
+        let firefox = ReservedTransportParameter::for_test(
+            TransportParameterId::MinAckDelayDraft00,
+            1_000u32.into(),
+        );
+        for min_ack_delay in [None, Some(2_000u32.into())] {
+            let mut buf = Vec::new();
+            let sent = TransportParameters {
+                min_ack_delay,
+                grease_transport_parameter: Some(firefox),
+                ..TransportParameters::default()
+            };
+            sent.write(&mut buf);
+            let read = TransportParameters::read(Side::Server, &mut buf.as_slice()).unwrap();
+            assert_eq!(read.min_ack_delay, min_ack_delay);
+            assert_eq!(read.min_ack_delay_draft00, Some(1_000u32.into()));
+
+            let mut with = Vec::new();
+            read.write(&mut with);
+            let mut without = Vec::new();
+            TransportParameters {
+                min_ack_delay,
+                ..TransportParameters::default()
+            }
+            .write(&mut without);
+            assert_eq!(with, without);
+        }
+    }
+
+    #[test]
     fn read_semantic_validation() {
         #[allow(clippy::type_complexity)]
         let illegal_params_builders: Vec<Box<dyn FnMut(&mut TransportParameters)>> = vec![
@@ -846,6 +903,13 @@ mod test {
                 // This min_ack_delay is bigger than max_ack_delay!
                 let min_ack_delay = t.max_ack_delay.0 * 1_000 + 1;
                 t.min_ack_delay = Some(VarInt::from_u64(min_ack_delay).unwrap())
+            }),
+            Box::new(|t| {
+                // So is this one of draft 00
+                t.grease_transport_parameter = Some(ReservedTransportParameter::for_test(
+                    TransportParameterId::MinAckDelayDraft00,
+                    VarInt::from_u64(t.max_ack_delay.0 * 1_000 + 1).unwrap(),
+                ))
             }),
             Box::new(|t| {
                 // Preferred address can only be sent by senders (and we are reading the transport

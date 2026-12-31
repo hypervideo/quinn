@@ -527,7 +527,8 @@ impl Connection {
                 .ack_frequency
                 .should_send_ack_frequency(self.path.rtt.get(), config, &self.peer_params)
                 && self.highest_space == SpaceId::Data
-                && self.peer_supports_ack_frequency();
+                && (self.peer_supports_ack_frequency()
+                    || self.peer_params.min_ack_delay_draft00.is_some());
         }
 
         // Reserving capacity can provide more capacity than we asked for. However, we are not
@@ -2104,6 +2105,7 @@ impl Connection {
                         retry_src_cid: None,
                         stateless_reset_token: None,
                         min_ack_delay: None,
+                        min_ack_delay_draft00: None,
                         ack_delay_exponent: TransportParameters::default().ack_delay_exponent,
                         max_ack_delay: TransportParameters::default().max_ack_delay,
                         ..params
@@ -3250,13 +3252,16 @@ impl Connection {
 
             trace!(?max_ack_delay, "ACK_FREQUENCY");
 
-            frame::AckFrequency {
+            let frame = frame::AckFrequency {
                 sequence: sequence_number,
                 ack_eliciting_threshold: config.ack_eliciting_threshold,
                 request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
                 reordering_threshold: config.reordering_threshold,
+            };
+            match self.peer_params.min_ack_delay {
+                Some(_) => frame.encode(buf),
+                None => frame.encode_draft00(buf),
             }
-            .encode(buf);
 
             sent.retransmits.get_or_create().ack_frequency = true;
 
@@ -3625,6 +3630,10 @@ impl Connection {
         self.key_phase = !self.key_phase;
     }
 
+    /// Whether the peer takes the IMMEDIATE_ACK frame and the current ACK_FREQUENCY frame
+    ///
+    /// A peer with [`TransportParameters::min_ack_delay_draft00`] alone takes neither, only the
+    /// ACK_FREQUENCY frame of its own draft.
     fn peer_supports_ack_frequency(&self) -> bool {
         self.peer_params.min_ack_delay.is_some()
     }

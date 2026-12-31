@@ -40,8 +40,10 @@ impl AckFrequencyState {
         config: &AckFrequencyConfig,
         peer_params: &TransportParameters,
     ) -> Duration {
-        let min_ack_delay =
-            Duration::from_micros(peer_params.min_ack_delay.map_or(0, |x| x.into()));
+        let min_ack_delay = peer_params
+            .min_ack_delay
+            .or(peer_params.min_ack_delay_draft00);
+        let min_ack_delay = Duration::from_micros(min_ack_delay.map_or(0, |x| x.into()));
 
         // Use the peer's max_ack_delay if no custom max_ack_delay was provided in the config
         let candidate = config.max_ack_delay.unwrap_or(self.peer_max_ack_delay);

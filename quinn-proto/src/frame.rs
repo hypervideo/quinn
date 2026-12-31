@@ -937,6 +937,24 @@ impl AckFrequency {
         buf.write(self.request_max_ack_delay);
         buf.write(self.reordering_threshold);
     }
+
+    /// Encodes the frame as draft 00 has it
+    ///
+    /// <https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-00.html#section-4>
+    ///
+    /// Its threshold counts the packet that triggers the ACK, and zero is invalid. Its last field is
+    /// one byte, not a threshold: 0 asks for an immediate ACK of each packet out of order, as a
+    /// reordering threshold of 1 does. 1 asks for none. That is the closest to all other thresholds,
+    /// and the ACK then comes `request_max_ack_delay` later at most.
+    pub(crate) fn encode_draft00<W: BufMut>(&self, buf: &mut W) {
+        buf.write(FrameType::ACK_FREQUENCY);
+        buf.write(self.sequence);
+        buf.write(
+            VarInt::from_u64(self.ack_eliciting_threshold.into_inner() + 1).unwrap_or(VarInt::MAX),
+        );
+        buf.write(self.request_max_ack_delay);
+        buf.put_u8((self.reordering_threshold != VarInt(1)).into());
+    }
 }
 
 #[cfg(test)]
@@ -944,6 +962,7 @@ mod test {
     use super::*;
     use crate::coding::Codec;
     use assert_matches::assert_matches;
+    use hex_literal::hex;
 
     fn frames(buf: Vec<u8>) -> Vec<Frame> {
         Iter::new(Bytes::from(buf))
@@ -995,6 +1014,36 @@ mod test {
             Frame::AckFrequency(decoded) => assert_eq!(decoded, &original),
             x => panic!("incorrect frame {x:?}"),
         }
+    }
+
+    #[test]
+    fn ack_frequency_bytes_of_each_draft() {
+        // The limits of a peer that should ACK by its timer alone
+        let frame = AckFrequency {
+            sequence: VarInt(1),
+            ack_eliciting_threshold: VarInt::from_u32(u32::MAX),
+            request_max_ack_delay: VarInt(20_000),
+            reordering_threshold: VarInt::from_u32(u32::MAX),
+        };
+        let mut current = Vec::new();
+        frame.encode(&mut current);
+        assert_eq!(
+            current,
+            hex!("40af 01 c0000000ffffffff 80004e20 c0000000ffffffff")
+        );
+        let mut draft00 = Vec::new();
+        frame.encode_draft00(&mut draft00);
+        assert_eq!(draft00, hex!("40af 01 c000000100000000 80004e20 01"));
+
+        // An ACK for each packet, at once
+        let frame = AckFrequency {
+            ack_eliciting_threshold: VarInt(0),
+            reordering_threshold: VarInt(1),
+            ..frame
+        };
+        let mut draft00 = Vec::new();
+        frame.encode_draft00(&mut draft00);
+        assert_eq!(draft00, hex!("40af 01 01 80004e20 00"));
     }
 
     #[test]

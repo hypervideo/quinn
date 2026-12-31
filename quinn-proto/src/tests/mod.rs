@@ -30,7 +30,7 @@ use crate::{
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
     frame::FrameStruct,
-    transport_parameters::TransportParameters,
+    transport_parameters::{ReservedTransportParameter, TransportParameterId, TransportParameters},
 };
 mod util;
 use util::*;
@@ -3286,6 +3286,103 @@ fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
         stats_after_ping.path.congestion_events - stats_after_connect.path.congestion_events,
         1
     );
+}
+
+/// A client that announces `min_ack_delay` in the parameter of the current draft of ACK frequency, in
+/// that of draft 00 as Firefox does, in both or in neither
+struct AnnouncesMinAckDelay {
+    crypto: Arc<crypto::rustls::QuicClientConfig>,
+    current: bool,
+    draft00: bool,
+}
+
+impl crypto::ClientConfig for AnnouncesMinAckDelay {
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        server_name: &str,
+        params: &TransportParameters,
+    ) -> Result<Box<dyn crypto::Session>, ConnectError> {
+        let min_ack_delay = VarInt::from_u32(1_000);
+        let params = TransportParameters {
+            // Above the 25 ms that the server asks for once it knows the RTT. So it asks again after
+            // its first flight, in a packet that is not coalesced and that the test can capture.
+            max_ack_delay: 50u32.into(),
+            min_ack_delay: self.current.then_some(min_ack_delay),
+            grease_transport_parameter: self.draft00.then(|| {
+                ReservedTransportParameter::for_test(
+                    TransportParameterId::MinAckDelayDraft00,
+                    min_ack_delay,
+                )
+            }),
+            ..*params
+        };
+        self.crypto
+            .clone()
+            .start_session(version, server_name, &params)
+    }
+}
+
+/// The server asks each client in the words of the client's own draft, and a client of draft 00 never
+/// gets an IMMEDIATE_ACK frame: Firefox closes the connection on a frame that it does not know.
+#[test]
+fn ack_frequency_speaks_the_draft_of_the_client() {
+    let _guard = subscribe();
+    let current = hex!("40af 01 c0000000ffffffff 800061a8 c0000000ffffffff").as_slice();
+    let draft00 = hex!("40af 01 c000000100000000 800061a8 01").as_slice();
+    for (announces_current, announces_draft00, expected) in [
+        (true, false, Some(current)),
+        (true, true, Some(current)),
+        (false, true, Some(draft00)),
+        (false, false, None),
+    ] {
+        let mut ack_frequency = AckFrequencyConfig::default();
+        ack_frequency
+            .ack_eliciting_threshold(u32::MAX.into())
+            .reordering_threshold(u32::MAX.into());
+        let mut transport = TransportConfig::default();
+        transport
+            .deterministic_packet_numbers(true)
+            .ack_frequency_config(Some(ack_frequency));
+        let mut server_config = server_config();
+        server_config.transport = Arc::new(transport);
+        let mut pair = Pair::new(Default::default(), server_config);
+        let client_ch = pair.begin_connect(ClientConfig::new(Arc::new(AnnouncesMinAckDelay {
+            crypto: Arc::new(client_crypto()),
+            current: announces_current,
+            draft00: announces_draft00,
+        })));
+        pair.drive_client();
+        pair.drive_server();
+        pair.drive_client();
+        pair.client.capture_inbound_packets = true;
+        pair.drive();
+
+        // MTU probes went out by now. Loss probes follow a lost ping.
+        let server_ch = pair.server.assert_accept();
+        let mtu = mem::replace(&mut pair.mtu, 0);
+        pair.server_conn_mut(server_ch).ping();
+        pair.drive_server();
+        pair.mtu = mtu;
+        pair.drive();
+
+        let stats = pair.server_conn_mut(server_ch).stats();
+        assert!(stats.path.sent_plpmtud_probes > 0);
+        assert_eq!(stats.path.lost_packets, 1);
+        assert_eq!(stats.frame_tx.ack_frequency > 0, expected.is_some());
+        assert_eq!(stats.frame_tx.immediate_ack > 0, announces_current);
+        let asked: Vec<_> = pair
+            .client
+            .captured_packets
+            .iter()
+            .filter_map(|packet| {
+                let start = packet.windows(2).position(|x| x == hex!("40af"))?;
+                Some(&packet[start..][..expected?.len()])
+            })
+            .collect();
+        assert_eq!(asked, Vec::from_iter(expected));
+        assert!(!pair.client_conn_mut(client_ch).is_closed());
+    }
 }
 
 fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle, ConnectionHandle) {
